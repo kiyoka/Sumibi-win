@@ -135,6 +135,72 @@ impl BudgetManager {
         self.consumed.store(next_count, Ordering::Release);
         Ok(next_count)
     }
+
+    /// Reset the consumed budget count to 0 both in memory and on disk.
+    pub fn reset(&self) -> Result<(), DecisionsError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| DecisionsError::PersistenceFailed)?;
+
+        if !self.file_path.as_os_str().is_empty() {
+            if let Some(parent) = self.file_path.parent() {
+                fs::create_dir_all(parent).map_err(|_| DecisionsError::PersistenceFailed)?;
+            }
+            let record = StoredBudget {
+                version: 1,
+                consumed_count: 0,
+                limit: self.limit,
+            };
+            let json = serde_json::to_string_pretty(&record)
+                .map_err(|_| DecisionsError::PersistenceFailed)?;
+
+            let tmp_path = self.file_path.with_extension("tmp");
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|_| DecisionsError::PersistenceFailed)?;
+            file.write_all(json.as_bytes())
+                .map_err(|_| DecisionsError::PersistenceFailed)?;
+            file.flush()
+                .map_err(|_| DecisionsError::PersistenceFailed)?;
+            drop(file);
+
+            fs::rename(&tmp_path, &self.file_path)
+                .map_err(|_| DecisionsError::PersistenceFailed)?;
+        }
+
+        self.consumed.store(0, Ordering::Release);
+        Ok(())
+    }
+
+    /// Reload the persisted consumed count from disk into memory.
+    pub fn reload_from_disk(&self) {
+        let Ok(_guard) = self.lock.lock() else {
+            return;
+        };
+        if self.file_path.as_os_str().is_empty() || !self.file_path.exists() {
+            return;
+        }
+        if let Ok(mut file) = fs::File::open(&self.file_path) {
+            let mut content = String::new();
+            if file.read_to_string(&mut content).is_ok() {
+                if let Ok(record) = serde_json::from_str::<StoredBudget>(&content) {
+                    self.consumed
+                        .store(record.consumed_count, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+/// Reset the default per-user persistent Decisions budget file (`decisions_budget.json`) to 0.
+pub fn reset_default_budget() -> Result<(), DecisionsError> {
+    let path = default_budget_path().ok_or(DecisionsError::PersistenceFailed)?;
+    let manager = BudgetManager::new(path, MAX_DECISIONS_BUDGET)?;
+    manager.reset()
 }
 
 /// Default per-user persistent budget file path (`%LOCALAPPDATA%\Sumibi\decisions_budget.json`).
@@ -334,5 +400,32 @@ mod tests {
         assert_eq!(items[0].converted_text.as_deref(), Some("炭火"));
         assert_eq!(items[1].id, 2);
         assert!(!items[1].should_convert);
+    }
+
+    #[test]
+    fn budget_manager_reset_and_reload_from_disk() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sumibi-budget-reset-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let budget_file = tmp_dir.join("decisions_budget.json");
+        let _ = fs::remove_file(&budget_file);
+
+        let live = BudgetManager::new(budget_file.clone(), 5).unwrap();
+        assert_eq!(live.reserve(), Ok(1));
+        assert_eq!(live.reserve(), Ok(2));
+        assert_eq!(live.consumed(), 2);
+
+        // Simulate settings UI resetting the budget file via another BudgetManager instance.
+        let ui = BudgetManager::new(budget_file.clone(), 5).unwrap();
+        assert_eq!(ui.consumed(), 2);
+        ui.reset().unwrap();
+        assert_eq!(ui.consumed(), 0);
+
+        // Live Host reloads from disk and immediately sees 0 consumed.
+        live.reload_from_disk();
+        assert_eq!(live.consumed(), 0);
+        assert_eq!(live.remaining(), 5);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

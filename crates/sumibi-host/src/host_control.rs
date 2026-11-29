@@ -528,6 +528,9 @@ fn run(
                 match commands.try_recv() {
                     Ok(Command::ReloadSettings) => {
                         action_error = None;
+                        if let Some(manager) = budget.as_ref() {
+                            manager.reload_from_disk();
+                        }
                         if let Some(path) = consent_path.as_deref() {
                             match reload_settings_into_authority_with(
                                 path,

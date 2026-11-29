@@ -32,6 +32,7 @@ struct Actions {
     continue_setup: Cell<bool>,
     debug_toggle: Cell<bool>,
     auto_conversion_toggle: Cell<bool>,
+    budget_reset: Cell<bool>,
     close: Cell<bool>,
 }
 struct View {
@@ -45,8 +46,9 @@ struct View {
     profile_strict: HWND,
     auto_conversion: HWND,
     auto_conversion_hint: HWND,
+    budget_reset: HWND,
     decisions_threshold: HWND,
-    budget_used: u64,
+    budget_used: Cell<u64>,
     user_dictionary: HWND,
     save: HWND,
     secret: HWND,
@@ -117,6 +119,10 @@ unsafe extern "system" fn procedure(
                 (*pointer).auto_conversion_toggle.set(true);
                 return LRESULT(0);
             }
+            if message == WM_COMMAND && key.0 & 0xffff == 26 && key.0 >> 16 == 0 {
+                (*pointer).budget_reset.set(true);
+                return LRESULT(0);
+            }
         }
         DefWindowProcW(hwnd, message, key, data)
     })
@@ -184,8 +190,8 @@ impl View {
             (
                 "自動変換を有効にする（Gemini Decisions / gemini-decision-1）".to_owned(),
                 format!(
-                    "利用状況: {} / {} 回（Gemini API キーを使用します。英語・記号は自動スキップ）",
-                    self.budget_used,
+                    "利用状況: {} / {} 回（英語・記号は自動スキップ）",
+                    self.budget_used.get(),
                     sumibi_host::decisions::MAX_DECISIONS_BUDGET
                 ),
             )
@@ -193,8 +199,8 @@ impl View {
             (
                 "自動変換を有効にする（OpenAI Decisions / gpt-6-luna）".to_owned(),
                 format!(
-                    "利用状況: {} / {} 回（OpenAI API キーが必要です。英語・記号は自動スキップ）",
-                    self.budget_used,
+                    "利用状況: {} / {} 回（英語・記号は自動スキップ）",
+                    self.budget_used.get(),
                     sumibi_host::decisions::MAX_DECISIONS_BUDGET
                 ),
             )
@@ -239,6 +245,7 @@ impl View {
                 let _ = EnableWindow(field, idle);
             }
             let _ = EnableWindow(self.decisions_threshold, idle && auto_checked);
+            let _ = EnableWindow(self.budget_reset, idle && self.budget_used.get() > 0);
             if let Some(checkbox) = self.debug_checkbox {
                 let _ = EnableWindow(checkbox, idle);
             }
@@ -354,8 +361,9 @@ impl View {
                 profile_strict: HWND::default(),
                 auto_conversion: HWND::default(),
                 auto_conversion_hint: HWND::default(),
+                budget_reset: HWND::default(),
                 decisions_threshold: HWND::default(),
-                budget_used,
+                budget_used: Cell::new(budget_used),
                 user_dictionary: HWND::default(),
                 save: HWND::default(),
                 secret: HWND::default(),
@@ -576,7 +584,17 @@ impl View {
                 None,
             );
             view.auto_conversion_hint =
-                child(w!("STATIC"), "", WINDOW_STYLE(0), 125, 260, 452, 20, 0)?;
+                child(w!("STATIC"), "", WINDOW_STYLE(0), 125, 260, 340, 20, 0)?;
+            view.budget_reset = child(
+                w!("BUTTON"),
+                "回数リセット",
+                WS_TABSTOP,
+                472,
+                256,
+                105,
+                24,
+                26,
+            )?;
 
             child(
                 w!("STATIC"),
@@ -915,6 +933,21 @@ fn edit(path: PathBuf, initial_setup: bool) -> Result<bool, &'static str> {
             .is_some_and(|saved| view.matches_destination(saved));
         if !key_destination_saved {
             set_text(view.secret, "");
+        }
+        if view.actions.budget_reset.replace(false) && pending.is_none() && key_pending.is_none() {
+            match sumibi_host::decisions::reset_default_budget() {
+                Ok(()) => {
+                    view.budget_used.set(0);
+                    view.update_key_labels();
+                    set_text(view.status, "自動変換の利用回数をリセットしました。");
+                }
+                Err(_) => {
+                    set_text(
+                        view.status,
+                        "自動変換の利用回数をリセットできませんでした。",
+                    );
+                }
+            }
         }
         if view.actions.auto_conversion_toggle.replace(false) {
             let checked = unsafe { SendMessageW(view.auto_conversion, BM_GETCHECK, None, None).0 }
@@ -1500,5 +1533,31 @@ mod tests {
         let style = unsafe { GetWindowLongW(view.user_dictionary, GWL_STYLE) };
         // ES_MULTILINE (0x0004) | ES_AUTOVSCROLL (0x0040) | ES_WANTRETURN (0x1000)
         assert_eq!(style & 0x1044, 0x1044);
+    }
+
+    #[test]
+    fn view_has_budget_reset_button_and_updates_label() {
+        let settings = Settings::new(
+            sumibi_host::manual::Scheme::Https,
+            "generativelanguage.googleapis.com",
+            443,
+            "/v1beta/openai/chat/completions",
+            "gemini-3.6-flash",
+        )
+        .unwrap();
+        let view = View::new(Some(&settings), false).expect("create view");
+        assert_eq!(text(view.budget_reset).unwrap(), "回数リセット");
+
+        view.budget_used.set(42);
+        view.update_key_labels();
+        assert!(text(view.auto_conversion_hint)
+            .unwrap()
+            .contains("利用状況: 42 /"));
+
+        view.budget_used.set(0);
+        view.update_key_labels();
+        assert!(text(view.auto_conversion_hint)
+            .unwrap()
+            .contains("利用状況: 0 /"));
     }
 }
