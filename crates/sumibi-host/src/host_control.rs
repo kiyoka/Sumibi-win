@@ -56,6 +56,7 @@ pub enum DispatchMode {
 enum Command {
     Grant(ConsentOffer),
     Revoke,
+    ReloadSettings,
 }
 
 #[derive(Clone)]
@@ -202,6 +203,9 @@ impl HostControl {
     pub fn try_revoke(&self) -> Result<(), ControlError> {
         self.submit(Command::Revoke)
     }
+    pub fn try_reload_settings(&self) -> Result<(), ControlError> {
+        self.submit(Command::ReloadSettings)
+    }
     pub fn try_accept_peer(&self, peer: PinnedProcess) -> Result<AcceptId, ControlError> {
         let (send, receive) = mpsc::sync_channel(1);
         self.submit_peer_request(PeerRequest::Shared { peer, reply: send })?;
@@ -344,7 +348,7 @@ fn run(
     status: &Mutex<HostStatus>,
     mode: DispatchMode,
 ) -> Result<(), ControlError> {
-    let (authority, credential_error, consent_path) = load()?;
+    let (authority, mut credential_error, consent_path) = load()?;
     let stop = Stop::new().map_err(|_| ControlError::Broker)?;
     let mut boot = Some(
         BrokerBoot::start(&authority, 64, Instant::now() + Duration::from_secs(2))
@@ -522,6 +526,24 @@ fn run(
             }
             if pending.is_none() && update.is_none() {
                 match commands.try_recv() {
+                    Ok(Command::ReloadSettings) => {
+                        action_error = None;
+                        if let Some(path) = consent_path.as_deref() {
+                            match reload_settings_into_authority_with(
+                                path,
+                                &authority,
+                                crate::credential_store::load_credential,
+                            ) {
+                                Ok(cred_err) => {
+                                    credential_error = cred_err;
+                                }
+                                Err(error) => {
+                                    action_error = Some(error);
+                                }
+                            }
+                        }
+                        active.store(false, Ordering::Release);
+                    }
                     Ok(command) => {
                         action_error = None;
                         let started = match command {
@@ -537,6 +559,7 @@ fn run(
                                 consent_path.clone(),
                             )
                             .map_err(classify),
+                            Command::ReloadSettings => unreachable!(),
                         };
                         match started {
                             Ok(task) => pending = Some(task),
@@ -647,6 +670,69 @@ fn run(
         }
         thread::park_timeout(Duration::from_millis(10));
     }
+}
+
+fn reload_settings_into_authority_with(
+    path: &std::path::Path,
+    authority: &PolicyAuthority,
+    credential_loader: impl FnOnce(
+        &crate::manual::Destination,
+    ) -> Result<
+        Option<crate::manual::Credential>,
+        sumibi_credentials::StoreError,
+    >,
+) -> Result<bool, ControlError> {
+    use crate::manual::PolicySource;
+    let settings = crate::settings::Settings::load(path).map_err(|_| ControlError::Startup)?;
+    let before = authority.snapshot();
+    let was_allowed = before.as_ref().is_some_and(|s| s.allowed);
+    let same_consent_target = before.as_ref().is_some_and(|s| {
+        s.destination == *settings.destination() && s.model.as_deref() == Some(settings.model())
+    });
+
+    authority
+        .save_settings(
+            settings.destination().clone(),
+            settings.model().to_owned(),
+            settings.protection_profile(),
+            settings.user_dictionary().to_owned(),
+            settings.decisions_confidence_threshold(),
+            || Ok(()),
+        )
+        .map_err(|_| ControlError::Unavailable)?;
+
+    let (_, credential_outcome) = authority
+        .update_stored_credential(credential_loader)
+        .map_err(|_| ControlError::Unavailable)?;
+    let credential_error = credential_outcome.is_err();
+
+    let after = authority.snapshot();
+    let has_credential = after.as_ref().is_some_and(|s| s.credential.is_some());
+
+    if !credential_error
+        && has_credential
+        && (settings.remembers_manual_consent() || (was_allowed && same_consent_target))
+    {
+        authority
+            .grant_manual_consent(settings.destination())
+            .map_err(|_| ControlError::Unavailable)?;
+    }
+
+    if settings.auto_conversion()
+        && !credential_error
+        && after.as_ref().is_some_and(|s| {
+            s.credential.is_some()
+                && (s.decisions_credential.is_some()
+                    || s.destination.host() == "api.openai.com"
+                    || s.destination.host() == "generativelanguage.googleapis.com")
+        })
+    {
+        authority
+            .grant_auto_consent(settings.destination())
+            .map_err(|_| ControlError::Unavailable)?;
+    }
+
+    Ok(credential_error)
 }
 
 #[cfg(test)]
@@ -1085,5 +1171,93 @@ mod tests {
 
         control.request_close();
         assert_eq!(finish(&mut control), Ok(()));
+    }
+
+    #[test]
+    fn reload_settings_updates_dictionary_threshold_and_auto_consent_live() {
+        let dir =
+            std::env::temp_dir().join(format!("sumibi-reload-settings-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let initial = crate::settings::Settings::new(
+            Scheme::Https,
+            "generativelanguage.googleapis.com",
+            443,
+            "/v1beta/openai/chat/completions",
+            "gemini-3.6-flash",
+        )
+        .unwrap()
+        .with_user_dictionary("sumibi = Sumibi")
+        .unwrap()
+        .with_auto_conversion(true)
+        .with_decisions_confidence_threshold(0.4)
+        .unwrap();
+        initial.save(&path).unwrap();
+
+        let authority = initial.new_authority().unwrap();
+        authority
+            .replace_credential(Some(Credential::new("test-key".into()).unwrap()))
+            .unwrap();
+        authority
+            .grant_manual_consent(initial.destination())
+            .unwrap();
+        authority.grant_auto_consent(initial.destination()).unwrap();
+        let before_settings_rev = authority.snapshot().unwrap().settings;
+
+        // Save updated dictionary and threshold to disk (as settings_window does).
+        let updated = initial
+            .clone()
+            .with_user_dictionary("sumibi = Sumibi\nsakutto = Sakutto")
+            .unwrap()
+            .with_decisions_confidence_threshold(0.7)
+            .unwrap();
+        updated.save(&path).unwrap();
+
+        let cred_err = reload_settings_into_authority_with(&path, &authority, |_| {
+            Ok(Some(Credential::new("test-key".into()).unwrap()))
+        })
+        .unwrap();
+        assert!(!cred_err);
+
+        let snap = authority.snapshot().unwrap();
+        assert_eq!(snap.user_dictionary, "sumibi = Sumibi\nsakutto = Sakutto");
+        assert!((snap.decisions_confidence_threshold - 0.7).abs() < 1e-9);
+        assert!(snap.allowed);
+        assert!(snap.auto_allowed);
+        assert!(snap.settings > before_settings_rev);
+
+        // Turning auto_conversion off revokes auto_allowed while keeping manual allowed.
+        let auto_off = updated.with_auto_conversion(false);
+        auto_off.save(&path).unwrap();
+        let cred_err = reload_settings_into_authority_with(&path, &authority, |_| {
+            Ok(Some(Credential::new("test-key".into()).unwrap()))
+        })
+        .unwrap();
+        assert!(!cred_err);
+        let snap2 = authority.snapshot().unwrap();
+        assert!(snap2.allowed);
+        assert!(!snap2.auto_allowed);
+
+        // Changing model revokes manual consent when not remembered.
+        let model_changed = crate::settings::Settings::new(
+            Scheme::Https,
+            "generativelanguage.googleapis.com",
+            443,
+            "/v1beta/openai/chat/completions",
+            "gemini-2.5-flash",
+        )
+        .unwrap();
+        model_changed.save(&path).unwrap();
+        let cred_err = reload_settings_into_authority_with(&path, &authority, |_| {
+            Ok(Some(Credential::new("test-key".into()).unwrap()))
+        })
+        .unwrap();
+        assert!(!cred_err);
+        let snap3 = authority.snapshot().unwrap();
+        assert_eq!(snap3.model.as_deref(), Some("gemini-2.5-flash"));
+        assert!(!snap3.allowed);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
