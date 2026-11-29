@@ -352,6 +352,7 @@ pub fn run(path: PathBuf, start_minimized: bool) -> Result<(), &'static str> {
         }
         if view.context.actions.open_settings.replace(false) {
             let _ = settings_window::run(path.clone());
+            let _ = service.control().try_reload_settings();
             unsafe {
                 let _ = ShowWindow(view.hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(view.hwnd);
