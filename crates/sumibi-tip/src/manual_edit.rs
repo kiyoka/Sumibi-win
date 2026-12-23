@@ -591,9 +591,21 @@ impl ManualEdit {
                     .finish(request, &current, &replacement)
                     .map_err(|_| windows::core::Error::from(E_ABORT))?;
                 // SAFETY: unchanged original range, fresh write cookie, consumed Core
-                // request. Own OnEndEdit may invalidate only after this single write.
+                // request. Wrap SetText in a standard TSF composition so Chromium/WebView2
+                // (e.g. ProseMirror in ChatGPT) commits the replacement once without
+                // triggering out-of-composition SetText duplication.
                 unsafe {
-                    range.SetText(cookie, 0, &text)?;
+                    let composition = self
+                        .snapshot
+                        .context
+                        .cast::<windows::Win32::UI::TextServices::ITfContextComposition>()
+                        .ok()
+                        .and_then(|service| service.StartComposition(cookie, &range, None).ok());
+                    let set_result = range.SetText(cookie, 0, &text);
+                    if let Some(comp) = composition {
+                        let _ = comp.EndComposition(cookie);
+                    }
+                    set_result?;
                     if let Some(start) = start {
                         let count = text.len() as i32;
                         let mut shifted = 0;
