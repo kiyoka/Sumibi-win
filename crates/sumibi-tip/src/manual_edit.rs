@@ -8,6 +8,22 @@ use std::rc::Weak;
 use std::time::{Duration, Instant};
 use sumibi_core::{ManualConversion, RequestId, Target};
 use windows::core::{ComObject, Ref};
+use windows::Win32::UI::TextServices::{
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContextComposition,
+};
+
+#[implement(ITfCompositionSink)]
+struct NoopCompositionSink;
+
+impl ITfCompositionSink_Impl for NoopCompositionSink_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        _pcomposition: Ref<ITfComposition>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
 
 struct Observation {
     owner: ThreadId,
@@ -496,7 +512,7 @@ impl ManualEdit {
         revision: Revision,
         replacement: String,
         still_allowed: impl Fn() -> bool + 'static,
-    ) -> Result<Option<ITfRange>> {
+    ) -> Result<(Option<ITfRange>, bool)> {
         self.finish_inner(
             manager,
             client,
@@ -516,7 +532,7 @@ impl ManualEdit {
         revision: Revision,
         replacement: String,
         still_allowed: Option<Box<dyn Fn() -> bool>>,
-    ) -> Result<Option<ITfRange>> {
+    ) -> Result<(Option<ITfRange>, bool)> {
         self.guard.check()?;
         if client != self.client
             || request != self.request
@@ -609,13 +625,16 @@ impl ManualEdit {
                 // clean composition commit without ExtendSelectionAndDelete +
                 // SetCompositionText + InsertText duplication.
                 unsafe {
-                    if let Some(comp) = self
+                    let sink: ITfCompositionSink = NoopCompositionSink.into();
+                    let start_res = self
                         .snapshot
                         .context
-                        .cast::<windows::Win32::UI::TextServices::ITfContextComposition>()
-                        .ok()
-                        .and_then(|service| service.StartComposition(cookie, &range, None).ok())
-                    {
+                        .cast::<ITfContextComposition>()
+                        .and_then(|service| service.StartComposition(cookie, &range, &sink));
+                    if let Ok(comp) = start_res {
+                        crate::session::debug_log(
+                            "ManualEdit::finish_inner: started two-phase TSF composition",
+                        );
                         *pending_out.borrow_mut() = Some(PendingCompositionCommit {
                             comp,
                             text,
@@ -623,6 +642,10 @@ impl ManualEdit {
                             restore_trailing_caret,
                         });
                         return Ok(());
+                    } else if let Err(err) = start_res {
+                        crate::session::debug_log(&format!(
+                            "ManualEdit::finish_inner: StartComposition failed ({err:?}), falling back to direct SetText"
+                        ));
                     }
                     range.SetText(cookie, 0, &text)?;
                     if let Some(start) = start {
@@ -649,6 +672,7 @@ impl ManualEdit {
                 Ok(())
             }),
         )?;
+        let mut used_composition = false;
         if let Some(PendingCompositionCommit {
             comp,
             text,
@@ -656,6 +680,7 @@ impl ManualEdit {
             restore_trailing_caret,
         }) = pending_commit.borrow_mut().take()
         {
+            used_composition = true;
             let output2 = anchor.clone();
             run(
                 &context,
@@ -692,7 +717,7 @@ impl ManualEdit {
             )?;
         }
         let retained = anchor.borrow_mut().take();
-        Ok(retained)
+        Ok((retained, used_composition))
     }
 }
 
