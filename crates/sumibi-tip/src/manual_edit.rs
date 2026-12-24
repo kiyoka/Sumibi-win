@@ -8,6 +8,22 @@ use std::rc::Weak;
 use std::time::{Duration, Instant};
 use sumibi_core::{ManualConversion, RequestId, Target};
 use windows::core::{ComObject, Ref};
+use windows::Win32::UI::TextServices::{
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContextComposition,
+};
+
+#[implement(ITfCompositionSink)]
+struct NoopCompositionSink;
+
+impl ITfCompositionSink_Impl for NoopCompositionSink_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        _pcomposition: Ref<ITfComposition>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
 
 struct Observation {
     owner: ThreadId,
@@ -496,7 +512,7 @@ impl ManualEdit {
         revision: Revision,
         replacement: String,
         still_allowed: impl Fn() -> bool + 'static,
-    ) -> Result<Option<ITfRange>> {
+    ) -> Result<(Option<ITfRange>, bool)> {
         self.finish_inner(
             manager,
             client,
@@ -516,7 +532,7 @@ impl ManualEdit {
         revision: Revision,
         replacement: String,
         still_allowed: Option<Box<dyn Fn() -> bool>>,
-    ) -> Result<Option<ITfRange>> {
+    ) -> Result<(Option<ITfRange>, bool)> {
         self.guard.check()?;
         if client != self.client
             || request != self.request
@@ -537,15 +553,26 @@ impl ManualEdit {
         }
         let context = self.snapshot.context.clone();
         let manager = manager.clone();
+        let snapshot_for_commit = self.snapshot.clone();
         let anchor = Rc::new(RefCell::new(None));
         let output = anchor.clone();
+        struct PendingCompositionCommit {
+            comp: windows::Win32::UI::TextServices::ITfComposition,
+            text: Vec<u16>,
+            start: Option<ITfRange>,
+            restore_trailing_caret: bool,
+        }
+        let pending_commit: Rc<RefCell<Option<PendingCompositionCommit>>> =
+            Rc::new(RefCell::new(None));
+        let pending_out = pending_commit.clone();
+        let manager_for_s1 = manager.clone();
         run(
             &context,
             client,
             true,
             Box::new(move |cookie| {
                 self.guard.check()?;
-                let range = validate_snapshot(&manager, &self.snapshot, cookie)?;
+                let range = validate_snapshot(&manager_for_s1, &self.snapshot, cookie)?;
                 let current = fresh_target(&self.snapshot, &range, cookie, self.identity)?;
                 let start = if still_allowed.is_some() {
                     unsafe {
@@ -567,7 +594,7 @@ impl ManualEdit {
                 };
                 // Fresh reads may call external COM. Check the retained observation
                 // and target again before the pure Core decision and immediate write.
-                let range = validate_snapshot(&manager, &self.snapshot, cookie)?;
+                let range = validate_snapshot(&manager_for_s1, &self.snapshot, cookie)?;
                 let restore_trailing_caret = still_allowed.is_some()
                     && unsafe {
                         self.snapshot
@@ -591,21 +618,36 @@ impl ManualEdit {
                     .finish(request, &current, &replacement)
                     .map_err(|_| windows::core::Error::from(E_ABORT))?;
                 // SAFETY: unchanged original range, fresh write cookie, consumed Core
-                // request. Wrap SetText in a standard TSF composition so Chromium/WebView2
-                // (e.g. ProseMirror in ChatGPT) commits the replacement once without
-                // triggering out-of-composition SetText duplication.
+                // request. Start a composition over the existing range in session 1
+                // without calling SetText yet so Chromium's TSFTextStore runs
+                // StartCompositionOnExistingText (SetCompositionFromExistingText),
+                // then replace and commit in session 2 so ProseMirror receives one
+                // clean composition commit without ExtendSelectionAndDelete +
+                // SetCompositionText + InsertText duplication.
                 unsafe {
-                    let composition = self
+                    let sink: ITfCompositionSink = NoopCompositionSink.into();
+                    let start_res = self
                         .snapshot
                         .context
-                        .cast::<windows::Win32::UI::TextServices::ITfContextComposition>()
-                        .ok()
-                        .and_then(|service| service.StartComposition(cookie, &range, None).ok());
-                    let set_result = range.SetText(cookie, 0, &text);
-                    if let Some(comp) = composition {
-                        let _ = comp.EndComposition(cookie);
+                        .cast::<ITfContextComposition>()
+                        .and_then(|service| service.StartComposition(cookie, &range, &sink));
+                    if let Ok(comp) = start_res {
+                        crate::session::debug_log(
+                            "ManualEdit::finish_inner: started two-phase TSF composition",
+                        );
+                        *pending_out.borrow_mut() = Some(PendingCompositionCommit {
+                            comp,
+                            text,
+                            start,
+                            restore_trailing_caret,
+                        });
+                        return Ok(());
+                    } else if let Err(err) = start_res {
+                        crate::session::debug_log(&format!(
+                            "ManualEdit::finish_inner: StartComposition failed ({err:?}), falling back to direct SetText"
+                        ));
                     }
-                    set_result?;
+                    range.SetText(cookie, 0, &text)?;
                     if let Some(start) = start {
                         let count = text.len() as i32;
                         let mut shifted = 0;
@@ -616,7 +658,7 @@ impl ManualEdit {
                         {
                             if restore_trailing_caret {
                                 let _ = restore_caret_after_write(
-                                    &manager,
+                                    &manager_for_s1,
                                     &self.snapshot,
                                     cookie,
                                     &start,
@@ -630,8 +672,52 @@ impl ManualEdit {
                 Ok(())
             }),
         )?;
+        let mut used_composition = false;
+        if let Some(PendingCompositionCommit {
+            comp,
+            text,
+            start,
+            restore_trailing_caret,
+        }) = pending_commit.borrow_mut().take()
+        {
+            used_composition = true;
+            let output2 = anchor.clone();
+            run(
+                &context,
+                client,
+                true,
+                Box::new(move |cookie| unsafe {
+                    let set_result = comp
+                        .GetRange()
+                        .and_then(|comp_range| comp_range.SetText(cookie, 0, &text));
+                    let _ = comp.EndComposition(cookie);
+                    set_result?;
+                    if let Some(start) = start {
+                        let count = text.len() as i32;
+                        let mut shifted = 0;
+                        if start
+                            .ShiftEnd(cookie, count, &mut shifted, std::ptr::null())
+                            .is_ok()
+                            && shifted == count
+                        {
+                            if restore_trailing_caret {
+                                let _ = restore_caret_after_write(
+                                    &manager,
+                                    &snapshot_for_commit,
+                                    cookie,
+                                    &start,
+                                    &text,
+                                );
+                            }
+                            *output2.borrow_mut() = Some(start);
+                        }
+                    }
+                    Ok(())
+                }),
+            )?;
+        }
         let retained = anchor.borrow_mut().take();
-        Ok(retained)
+        Ok((retained, used_composition))
     }
 }
 
