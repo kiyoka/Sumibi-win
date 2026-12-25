@@ -214,7 +214,7 @@ impl DrainSink {
         let context = ticket.context().clone();
         let request = ticket.request();
         let revision = ticket.revision();
-        let anchor = ticket.finish_retaining(
+        let (anchor, used_composition) = ticket.finish_retaining(
             &self.manager,
             self.client,
             request,
@@ -232,6 +232,18 @@ impl DrainSink {
                 }
             },
         )?;
+        self.state.record(
+            None,
+            "composition_mode",
+            format_args!(
+                "{}",
+                if used_composition {
+                    "two_phase"
+                } else {
+                    "direct"
+                }
+            ),
+        );
         // Capture a fresh edit ticket on the next hotkey. Some applications
         // update the selection only after the initial TSF write has returned.
         if let Some(anchor) = anchor {
@@ -743,6 +755,25 @@ fn context_token(context: &ITfContext) -> usize {
         .unwrap_or(0)
 }
 
+fn is_emacs_executable_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "emacs.exe" | "runemacs.exe" | "emacs-w32.exe"
+    )
+}
+
+fn should_passthrough_ctrl_j() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(is_emacs_executable_name)
+        })
+        .unwrap_or(false)
+}
+
 impl TipHostSession {
     /// Start the autonomous session manager and register the conversion hotkey.
     pub fn start(manager: &ITfThreadMgr, client: u32) -> Result<Self> {
@@ -910,8 +941,12 @@ impl TipHostSession {
             last_auto_text,
         };
 
-        // Register preserved key (Ctrl+J)
-        session.register_preserved_key()?;
+        // Register preserved key (Ctrl+J), except in Emacs where Ctrl+J must pass through.
+        if should_passthrough_ctrl_j() {
+            debug_log("Skipping Ctrl+J preserved key registration for Emacs process");
+        } else {
+            session.register_preserved_key()?;
+        }
 
         Ok(session)
     }
@@ -1145,7 +1180,7 @@ impl TipHostSession {
         if self.owner != thread::current().id() {
             return Err(RPC_E_WRONG_THREAD.into());
         }
-        if *key != COMMAND_CONVERT {
+        if *key != COMMAND_CONVERT || should_passthrough_ctrl_j() {
             return Ok(false.into());
         }
         self.kill_auto_timer();
@@ -2289,5 +2324,16 @@ mod tests {
         state.allowed.store(false, Ordering::Release);
         state.auto_allowed.store(false, Ordering::Release);
         assert!(!state.is_input_monitored());
+    }
+
+    #[test]
+    fn emacs_executables_passthrough_ctrl_j() {
+        assert!(is_emacs_executable_name("emacs.exe"));
+        assert!(is_emacs_executable_name("EMACS.EXE"));
+        assert!(is_emacs_executable_name("runemacs.exe"));
+        assert!(is_emacs_executable_name("emacs-w32.exe"));
+        assert!(!is_emacs_executable_name("Antigravity.exe"));
+        assert!(!is_emacs_executable_name("ChatGPT.exe"));
+        assert!(!is_emacs_executable_name("notepad.exe"));
     }
 }
