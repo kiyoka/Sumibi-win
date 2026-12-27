@@ -214,7 +214,7 @@ impl DrainSink {
         let context = ticket.context().clone();
         let request = ticket.request();
         let revision = ticket.revision();
-        let anchor = ticket.finish_retaining(
+        let (anchor, used_composition) = ticket.finish_retaining(
             &self.manager,
             self.client,
             request,
@@ -232,6 +232,18 @@ impl DrainSink {
                 }
             },
         )?;
+        self.state.record(
+            None,
+            "composition_mode",
+            format_args!(
+                "{}",
+                if used_composition {
+                    "two_phase"
+                } else {
+                    "direct"
+                }
+            ),
+        );
         // Capture a fresh edit ticket on the next hotkey. Some applications
         // update the selection only after the initial TSF write has returned.
         if let Some(anchor) = anchor {
